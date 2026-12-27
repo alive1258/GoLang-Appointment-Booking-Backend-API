@@ -76,3 +76,11 @@ func Internal(c echo.Context, message string) error {
         Message: message,
     })
 }
+
+func Custom(c echo.Context, status int, message string, data interface{}) error {
+    return c.JSON(status, ErrorResponse{
+        Success: false,
+        Message: message,
+        Errors:  data,
+    })
+}
