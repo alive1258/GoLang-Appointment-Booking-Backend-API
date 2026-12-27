@@ -1,190 +1,87 @@
-package appointment
+package availability
 
 import (
 	"context"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgconn"
-	"gorm.io/gorm"
-
-	"appointment-booking-api/internal/availability"
-	serviceModel "appointment-booking-api/internal/service"
-	"appointment-booking-api/pkg/errors"
-	"appointment-booking-api/pkg/utils"
 )
 
-type ServiceInfoFinder interface {
-	FindByID(ctx context.Context, id uuid.UUID) (*serviceModel.Service, error)
+type ServiceFinder interface {
+	FindByID(ctx context.Context, id uuid.UUID) (*ServiceInfo, error)
 }
 
-type ProviderFinder interface {
-	FindByID(ctx context.Context, id uuid.UUID) (interface{ GetTimezone() string }, error)
+type ServiceInfo struct {
+	DurationMinutes int
+	BufferMinutes   int
 }
 
 type Service struct {
 	repo     *Repository
-	avSvc    *availability.Service
-	svcSvc   ServiceInfoFinder
-	provSvc  ProviderFinder
+	provider interface {
+		FindByID(ctx context.Context, id uuid.UUID) (interface{ GetTimezone() string }, error)
+	}
+	serviceFinder ServiceFinder
 }
 
-func NewService(repo *Repository, av *availability.Service, sf ServiceInfoFinder, pf ProviderFinder) *Service {
-	return &Service{repo: repo, avSvc: av, svcSvc: sf, provSvc: pf}
+func NewService(
+	repo *Repository,
+	prov interface {
+		FindByID(ctx context.Context, id uuid.UUID) (interface{ GetTimezone() string }, error)
+	},
+	sf ServiceFinder,
+) *Service {
+	return &Service{repo: repo, provider: prov, serviceFinder: sf}
 }
 
-func (s *Service) Create(ctx context.Context, customerID uuid.UUID, req CreateAppointmentRequest) (*CreateAppointmentResponse, error) {
-	providerID, err := uuid.Parse(req.ProviderID)
-	if err != nil {
-		return nil, errors.ErrBadRequest
-	}
-	serviceID, err := uuid.Parse(req.ServiceID)
-	if err != nil {
-		return nil, errors.ErrBadRequest
-	}
-	svc, err := s.svcSvc.FindByID(ctx, serviceID)
-	if err != nil {
-		return nil, errors.ErrNotFound
-	}
-	if svc.ProviderID != providerID {
-		return nil, errors.ErrBadRequest
-	}
-
-	start := req.StartTime.UTC()
-	end := start.Add(time.Duration(svc.DurationMinutes) * time.Minute)
-
-	prov, err := s.provSvc.FindByID(ctx, providerID)
-	if err != nil {
-		return nil, errors.ErrNotFound
-	}
-	tzName := "UTC"
-	if p, ok := prov.(interface{ GetTimezone() string }); ok {
-		tzName = p.GetTimezone()
-	}
-	loc, err := time.LoadLocation(tzName)
-	if err != nil {
-		loc = time.UTC
-	}
-	localStart := start.In(loc)
-	dayStart := time.Date(localStart.Year(), localStart.Month(), localStart.Day(), 0, 0, 0, 0, loc)
-	dayEnd := dayStart.Add(24 * time.Hour)
-
-	slots, err := s.avSvc.GetAvailableSlots(ctx, providerID, serviceID, dayStart, dayEnd)
+func (s *Service) GetAvailableSlots(
+	ctx context.Context,
+	providerID, serviceID uuid.UUID,
+	dateStart, dateEnd time.Time,
+) ([]Slot, error) {
+	info, err := s.serviceFinder.FindByID(ctx, serviceID)
 	if err != nil {
 		return nil, err
 	}
-	found := false
-	for _, slot := range slots {
-		if slot.StartTime.Equal(start) && slot.Available {
-			found = true
-			break
-		}
-	}
-	if !found {
-		return nil, errors.ErrSlotUnavailable
-	}
 
-	appt := &Appointment{
-		BookingReference: utils.GenerateBookingReference(),
-		CustomerID:       customerID,
-		ProviderID:       providerID,
-		ServiceID:        serviceID,
-		StartTime:        start,
-		EndTime:          end,
-		Status:           StatusPending,
-		Notes:            req.Notes,
-		Price:            svc.Price,
-		Currency:         svc.Currency,
-	}
-	if err := s.repo.Create(ctx, appt); err != nil {
-		if pgErr, ok := err.(*pgconn.PgError); ok && pgErr.Code == "23P01" {
-			return nil, errors.ErrDoubleBooking
-		}
-		if err == gorm.ErrDuplicatedKey {
-			return nil, errors.ErrDoubleBooking
-		}
+	day := int16(dateStart.Weekday())
+	whs, err := s.repo.FindWorkingHoursByDay(ctx, providerID, day)
+	if err != nil {
 		return nil, err
 	}
-	return &CreateAppointmentResponse{
-		BookingReference: appt.BookingReference,
-		Status:           appt.Status,
-		ProviderID:       appt.ProviderID.String(),
-		ServiceID:        appt.ServiceID.String(),
-		StartTime:        appt.StartTime,
-		EndTime:          appt.EndTime,
-	}, nil
+
+	occupied, err := s.repo.FindAppointmentsInRange(ctx, providerID, dateStart, dateEnd)
+	if err != nil {
+		return nil, err
+	}
+	blocked, err := s.repo.FindBlockedSlotsInRange(ctx, providerID, dateStart, dateEnd)
+	if err != nil {
+		return nil, err
+	}
+	for _, b := range blocked {
+		occupied = append(occupied, [2]time.Time{b.StartTime, b.EndTime})
+	}
+
+	var all []Slot
+	for _, wh := range whs {
+		ds, e1 := combineDateTime(dateStart, wh.StartTime)
+		de, e2 := combineDateTime(dateStart, wh.EndTime)
+		if e1 != nil || e2 != nil {
+			continue
+		}
+		slots := GenerateSlots(ds, de, info.DurationMinutes, info.BufferMinutes, occupied)
+		all = append(all, slots...)
+	}
+	return all, nil
 }
 
-func (s *Service) Cancel(ctx context.Context, userID uuid.UUID, appointmentID uuid.UUID, isProvider bool) error {
-	appt, err := s.repo.FindByID(ctx, appointmentID)
+func combineDateTime(day time.Time, timeStr string) (time.Time, error) {
+	parsed, err := time.Parse("15:04", timeStr)
 	if err != nil {
-		return errors.ErrNotFound
+		parsed, err = time.Parse("15:04:05", timeStr)
+		if err != nil {
+			return time.Time{}, err
+		}
 	}
-	if !isProvider && appt.CustomerID != userID {
-		return errors.ErrForbidden
-	}
-	if isProvider && appt.ProviderID != userID {
-		return errors.ErrForbidden
-	}
-	if err := ValidateTransition(appt.Status, StatusCancelled); err != nil {
-		return err
-	}
-	return s.repo.UpdateStatus(ctx, appointmentID, appt.Status, StatusCancelled, userID)
-}
-
-func (s *Service) Confirm(ctx context.Context, providerUserID uuid.UUID, appointmentID uuid.UUID) error {
-	appt, err := s.repo.FindByID(ctx, appointmentID)
-	if err != nil {
-		return errors.ErrNotFound
-	}
-	if appt.ProviderID != providerUserID {
-		return errors.ErrForbidden
-	}
-	if err := ValidateTransition(appt.Status, StatusConfirmed); err != nil {
-		return err
-	}
-	return s.repo.UpdateStatus(ctx, appointmentID, appt.Status, StatusConfirmed, providerUserID)
-}
-
-func (s *Service) Complete(ctx context.Context, providerUserID uuid.UUID, appointmentID uuid.UUID) error {
-	appt, err := s.repo.FindByID(ctx, appointmentID)
-	if err != nil {
-		return errors.ErrNotFound
-	}
-	if appt.ProviderID != providerUserID {
-		return errors.ErrForbidden
-	}
-	if err := ValidateTransition(appt.Status, StatusCompleted); err != nil {
-		return err
-	}
-	return s.repo.UpdateStatus(ctx, appointmentID, appt.Status, StatusCompleted, providerUserID)
-}
-
-func (s *Service) Reject(ctx context.Context, providerUserID uuid.UUID, appointmentID uuid.UUID) error {
-	appt, err := s.repo.FindByID(ctx, appointmentID)
-	if err != nil {
-		return errors.ErrNotFound
-	}
-	if appt.ProviderID != providerUserID {
-		return errors.ErrForbidden
-	}
-	if err := ValidateTransition(appt.Status, StatusRejected); err != nil {
-		return err
-	}
-	return s.repo.UpdateStatus(ctx, appointmentID, appt.Status, StatusRejected, providerUserID)
-}
-
-func (s *Service) Reschedule(ctx context.Context, userID uuid.UUID, appointmentID uuid.UUID, newStart time.Time) error {
-	appt, err := s.repo.FindByID(ctx, appointmentID)
-	if err != nil {
-		return errors.ErrNotFound
-	}
-	if appt.CustomerID != userID {
-		return errors.ErrForbidden
-	}
-	if appt.Status != StatusPending && appt.Status != StatusConfirmed {
-		return errors.ErrInvalidTransition
-	}
-	duration := appt.EndTime.Sub(appt.StartTime)
-	return s.repo.Reschedule(ctx, appointmentID, newStart.UTC(), newStart.UTC().Add(duration), userID)
+	return time.Date(day.Year(), day.Month(), day.Day(), parsed.Hour(), parsed.Minute(), 0, 0, day.Location()), nil
 }
