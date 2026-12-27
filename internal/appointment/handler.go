@@ -1,10 +1,11 @@
-package appointment
+package availability
 
 import (
+	"time"
+
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
 
-	"appointment-booking-api/pkg/errors"
 	"appointment-booking-api/pkg/middleware"
 	"appointment-booking-api/pkg/response"
 )
@@ -13,136 +14,118 @@ type Handler struct{ svc *Service }
 
 func NewHandler(svc *Service) *Handler { return &Handler{svc: svc} }
 
-func (h *Handler) Create(c echo.Context) error {
-	userID, _ := uuid.Parse(c.Get(middleware.ContextUserID).(string))
-	var req CreateAppointmentRequest
+type workingHourInput struct {
+	DayOfWeek   int16  `json:"day_of_week" validate:"min=0,max=6"`
+	StartTime   string `json:"start_time" validate:"required"`
+	EndTime     string `json:"end_time" validate:"required"`
+	IsAvailable bool   `json:"is_available"`
+}
+
+type setWorkingHoursRequest struct {
+	Hours []workingHourInput `json:"hours" validate:"required"`
+}
+
+func (h *Handler) SetWorkingHours(c echo.Context) error {
+	providerID, _ := uuid.Parse(c.Get(middleware.ContextUserID).(string))
+	var req setWorkingHoursRequest
 	if err := c.Bind(&req); err != nil {
 		return response.BadRequest(c, "invalid request body", err.Error())
 	}
 	if err := c.Validate(req); err != nil {
 		return response.BadRequest(c, "validation failed", err.Error())
 	}
-	res, err := h.svc.Create(c.Request().Context(), userID, req)
-	if err != nil {
-		switch err {
-		case errors.ErrSlotUnavailable:
-			return response.Conflict(c, "selected slot is not available")
-		case errors.ErrDoubleBooking:
-			return response.Conflict(c, "this time slot is already booked")
-		case errors.ErrNotFound:
-			return response.NotFound(c, "service or provider not found")
-		case errors.ErrBadRequest:
-			return response.BadRequest(c, "invalid provider or service", nil)
-		}
-		return response.Internal(c, "failed to create appointment")
+	whs := make([]WorkingHour, 0, len(req.Hours))
+	for _, h := range req.Hours {
+		whs = append(whs, WorkingHour{
+			DayOfWeek:   h.DayOfWeek,
+			StartTime:   h.StartTime,
+			EndTime:     h.EndTime,
+			IsAvailable: h.IsAvailable,
+		})
 	}
-	return response.Created(c, "appointment booked successfully", res)
+	if err := h.svc.repo.ReplaceWorkingHours(c.Request().Context(), providerID, whs); err != nil {
+		return response.Internal(c, "failed to save working hours")
+	}
+	return response.OK(c, "working hours saved", nil)
 }
 
-func (h *Handler) Cancel(c echo.Context) error {
-	userID, _ := uuid.Parse(c.Get(middleware.ContextUserID).(string))
-	role, _ := c.Get(middleware.ContextRole).(string)
+func (h *Handler) ListWorkingHours(c echo.Context) error {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		return response.BadRequest(c, "invalid appointment id", nil)
+		return response.BadRequest(c, "invalid provider id", nil)
 	}
-	if err := h.svc.Cancel(c.Request().Context(), userID, id, role == "PROVIDER"); err != nil {
-		switch err {
-		case errors.ErrForbidden:
-			return response.Forbidden(c, "you cannot cancel this appointment")
-		case errors.ErrInvalidTransition:
-			return response.Conflict(c, "appointment cannot be cancelled in its current state")
-		case errors.ErrNotFound:
-			return response.NotFound(c, "appointment not found")
-		}
-		return response.Internal(c, "failed to cancel appointment")
+	list, err := h.svc.repo.ListWorkingHours(c.Request().Context(), id)
+	if err != nil {
+		return response.Internal(c, "failed to list working hours")
 	}
-	return response.OK(c, "appointment cancelled", nil)
+	return response.OK(c, "working hours retrieved", list)
 }
 
-func (h *Handler) Confirm(c echo.Context) error {
-	userID, _ := uuid.Parse(c.Get(middleware.ContextUserID).(string))
-	id, err := uuid.Parse(c.Param("id"))
-	if err != nil {
-		return response.BadRequest(c, "invalid appointment id", nil)
-	}
-	if err := h.svc.Confirm(c.Request().Context(), userID, id); err != nil {
-		switch err {
-		case errors.ErrForbidden:
-			return response.Forbidden(c, "not your appointment")
-		case errors.ErrInvalidTransition:
-			return response.Conflict(c, "invalid status transition")
-		case errors.ErrNotFound:
-			return response.NotFound(c, "appointment not found")
-		}
-		return response.Internal(c, "failed to confirm appointment")
-	}
-	return response.OK(c, "appointment confirmed", nil)
+type availableSlotsQuery struct {
+	Date      string `query:"date" validate:"required"`
+	ServiceID string `query:"service_id" validate:"required,uuid"`
 }
 
-func (h *Handler) Complete(c echo.Context) error {
-	userID, _ := uuid.Parse(c.Get(middleware.ContextUserID).(string))
-	id, err := uuid.Parse(c.Param("id"))
+func (h *Handler) GetAvailableSlots(c echo.Context) error {
+	providerID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		return response.BadRequest(c, "invalid appointment id", nil)
+		return response.BadRequest(c, "invalid provider id", nil)
 	}
-	if err := h.svc.Complete(c.Request().Context(), userID, id); err != nil {
-		switch err {
-		case errors.ErrForbidden:
-			return response.Forbidden(c, "not your appointment")
-		case errors.ErrInvalidTransition:
-			return response.Conflict(c, "invalid status transition")
-		case errors.ErrNotFound:
-			return response.NotFound(c, "appointment not found")
-		}
-		return response.Internal(c, "failed to complete appointment")
+	q := new(availableSlotsQuery)
+	if err := c.Bind(q); err != nil {
+		return response.BadRequest(c, "invalid query", err.Error())
 	}
-	return response.OK(c, "appointment completed", nil)
+	if err := c.Validate(q); err != nil {
+		return response.BadRequest(c, "validation failed", err.Error())
+	}
+	serviceID, _ := uuid.Parse(q.ServiceID)
+	date, err := time.Parse("2006-01-02", q.Date)
+	if err != nil {
+		return response.BadRequest(c, "invalid date format (YYYY-MM-DD)", nil)
+	}
+	start := date
+	end := date.Add(24 * time.Hour)
+	slots, err := h.svc.GetAvailableSlots(c.Request().Context(), providerID, serviceID, start, end)
+	if err != nil {
+		return response.Internal(c, "failed to compute slots")
+	}
+	return response.OK(c, "Available slots retrieved successfully", map[string]interface{}{
+		"date":     q.Date,
+		"timezone": "UTC",
+		"slots":    slots,
+	})
 }
 
-func (h *Handler) Reject(c echo.Context) error {
-	userID, _ := uuid.Parse(c.Get(middleware.ContextUserID).(string))
-	id, err := uuid.Parse(c.Param("id"))
-	if err != nil {
-		return response.BadRequest(c, "invalid appointment id", nil)
-	}
-	if err := h.svc.Reject(c.Request().Context(), userID, id); err != nil {
-		switch err {
-		case errors.ErrForbidden:
-			return response.Forbidden(c, "not your appointment")
-		case errors.ErrInvalidTransition:
-			return response.Conflict(c, "invalid status transition")
-		case errors.ErrNotFound:
-			return response.NotFound(c, "appointment not found")
-		}
-		return response.Internal(c, "failed to reject appointment")
-	}
-	return response.OK(c, "appointment rejected", nil)
+type blockedSlotRequest struct {
+	StartTime time.Time `json:"start_time" validate:"required"`
+	EndTime   time.Time `json:"end_time" validate:"required"`
+	Reason    string    `json:"reason"`
 }
 
-func (h *Handler) Reschedule(c echo.Context) error {
-	userID, _ := uuid.Parse(c.Get(middleware.ContextUserID).(string))
-	id, err := uuid.Parse(c.Param("id"))
-	if err != nil {
-		return response.BadRequest(c, "invalid appointment id", nil)
-	}
-	var req RescheduleRequest
+func (h *Handler) BlockSlot(c echo.Context) error {
+	providerID, _ := uuid.Parse(c.Get(middleware.ContextUserID).(string))
+	var req blockedSlotRequest
 	if err := c.Bind(&req); err != nil {
 		return response.BadRequest(c, "invalid request body", err.Error())
 	}
 	if err := c.Validate(req); err != nil {
 		return response.BadRequest(c, "validation failed", err.Error())
 	}
-	if err := h.svc.Reschedule(c.Request().Context(), userID, id, req.StartTime); err != nil {
-		switch err {
-		case errors.ErrForbidden:
-			return response.Forbidden(c, "not your appointment")
-		case errors.ErrInvalidTransition:
-			return response.Conflict(c, "appointment cannot be rescheduled")
-		case errors.ErrNotFound:
-			return response.NotFound(c, "appointment not found")
-		}
-		return response.Internal(c, "failed to reschedule appointment")
+	bs := &BlockedSlot{ProviderID: providerID, StartTime: req.StartTime, EndTime: req.EndTime, Reason: req.Reason}
+	if err := h.svc.repo.CreateBlockedSlot(c.Request().Context(), bs); err != nil {
+		return response.Internal(c, "failed to block slot")
 	}
-	return response.OK(c, "appointment rescheduled", nil)
+	return response.Created(c, "slot blocked", bs)
+}
+
+func (h *Handler) UnblockSlot(c echo.Context) error {
+	providerID, _ := uuid.Parse(c.Get(middleware.ContextUserID).(string))
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		return response.BadRequest(c, "invalid blocked slot id", nil)
+	}
+	if err := h.svc.repo.DeleteBlockedSlot(c.Request().Context(), providerID, id); err != nil {
+		return response.Internal(c, "failed to unblock slot")
+	}
+	return response.OK(c, "slot unblocked", nil)
 }
